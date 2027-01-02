@@ -8,7 +8,7 @@ boards="$1" out="$2"
 : "${BOOTLOADER:?}" "${SD_FAT_LABEL:?}" "${ROOT_LABEL:?}"
 mkdir -p "${out}"
 
-# Consumers source device.conf (some under set -e, cores.sh inside $(...)), so it stays POSIX sh,
+# Consumers source device.conf (some under set -e), so it stays POSIX sh,
 # prints nothing and always returns 0.
 awk -v q="'" '
   /^[[:space:]]*(#|$)/ { next }

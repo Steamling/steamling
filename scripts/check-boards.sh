@@ -37,10 +37,10 @@ check_contract() {  # $1 = "<key> <kind>" lines, $2.. = consumer files
   done
 }
 
-# The consumers are whatever names device.conf, cores.sh or steamlingd's Board, so a key one of them
+# The consumers are whatever names device.conf or steamlingd's Board, so a key one of them
 # starts reading must get a table row saying whether every board sets it.
 mapfile -t _consumers < <(cd "${STEAMLING_ROOT}" && git grep -l -F -e /usr/lib/steamling/device.conf \
-  -e /usr/lib/steamling/cores.sh -e 'board::Board' -e 'board::{self, Board}' \
+  -e 'board::Board' -e 'board::{self, Board}' \
   -- packages devices overlay ':!*/PKGBUILD' | sed "s|^|${STEAMLING_ROOT}/|")
 _bad="$(check_contract "${_keys}" "${_consumers[@]}" | paste -sd ';' -)"
 if [ -z "${_bad}" ]; then note "device.conf keys vs consumers" "ok (${#_consumers[@]} consumers)"
@@ -197,7 +197,7 @@ check_boards() {  # $1 = SoC, $2 = boards dir
   done
 
   # The rendered dispatcher: each row picks its board, anything else the first board flagged
-  # unknown, and nothing reaches stdout (cores.sh sources it inside $(...)).
+  # unknown, and nothing reaches stdout.
   if sh -n "${t}/device.conf" 2>/dev/null; then
     while IFS='|' read -r b m; do
       probe_model "${t}" "${m}" "${b}|"

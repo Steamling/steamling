@@ -136,11 +136,11 @@ kernel update, rollback and cmdline change. Kernel packages ship no deploy scrip
 
 ## The runtime contract (`/usr/lib/steamling/device.conf` -> `boards/<board>.conf`)
 
-Sourced at launch by shared scripts (`steamling-steam`, the desktop session, bsp-common's
-`cores.sh`, the install and rollback tools; the table names each), and read by steamlingd's
+Sourced at launch by shared scripts (`steamling-steam`, the desktop session and the install
+and rollback tools), and read by steamlingd's
 `board.rs` for the emulator launchers, sleep and irq placement. `/etc/steamling/device.conf` is
-the admin override (read after, wins). Every key a script that sources device.conf (or
-`cores.sh`) or steamlingd reads has a row, and `make check` fails on one that
+the admin override (read after, wins). Every key a script or steamlingd reads has a row,
+and `make check` fails on one that
 does not. Absent = `required` means every board resolves it (`make check` fails a board that
 leaves it unset); otherwise it says what a board without the key gets. Keys:
 

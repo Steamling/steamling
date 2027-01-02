@@ -1,5 +1,4 @@
-// The board's facts, as the shell scripts get them by sourcing device.conf and cores.sh. Those two
-// stay the scripts' way in, and the tests here hold this to the same answers.
+// The board's facts, as the shell scripts get them by sourcing device.conf.
 //
 // device.conf is shell, but the one the build renders (scripts/render-bsp.sh) only picks a board
 // file by devicetree model, and board files only set plain values. This reads that much itself,
@@ -219,19 +218,6 @@ mod tests {
         fn board(&self, files: &[&str]) -> Board {
             Board::from(files.iter().map(|f| self.at(f)).collect(), &self.at("model"), &self.at("cpu"))
         }
-        /// What cores.sh answers for these files and cores.
-        fn cores_sh(&self, files: &[&str], call: &str) -> Vec<usize> {
-            let sh = fs::read_to_string(format!("{TREE}/packages/shared/steamling-bsp-common/cores.sh")).unwrap();
-            let conf = "/usr/lib/steamling/device.conf /etc/steamling/device.conf";
-            assert!(sh.contains(conf) && sh.contains(CPUS));
-            let sh = sh.replace(conf, &files.iter().map(|f| self.at(f)).collect::<Vec<_>>().join(" "));
-            let lib = self.write("cores.sh", &sh.replace(CPUS, &self.at("cpu")));
-            let out = Command::new("sh").args(["-c", &format!(". {lib}; {call}")]).output().unwrap();
-            let mut cores: Vec<usize> =
-                String::from_utf8(out.stdout).unwrap().trim().split(',').filter_map(|n| n.parse().ok()).collect();
-            cores.sort_unstable();
-            cores
-        }
     }
 
     impl Drop for Dir {
@@ -337,34 +323,40 @@ mod tests {
     }
 
     #[test]
-    fn cores_as_cores_sh_has_them() {
-        let caps: [&[i64]; 4] = [
-            &[325, 325, 325, 773, 773, 799, 799, 1024],
-            &[1024, 1024, 1024, 1024],
-            &[1024, 400, 900, 400],
-            &[300, 300, 300, 300, 300, 300, 300, 300, 1024, 1024, 1024, 1024],
+    fn listed_cores_and_capacity_fallbacks() {
+        let boards: &[(&[i64], &[usize])] = &[
+            (&[325, 325, 325, 773, 773, 799, 799, 1024], &[3, 4, 5, 6, 7]),
+            (&[1024; 4], &[0, 1, 2, 3]),
+            (&[1024, 400, 900, 400], &[0, 2]),
+            (&[300, 300, 300, 300, 300, 300, 300, 300, 1024, 1024, 1024, 1024], &[8, 9, 10, 11]),
         ];
-        let specs = ["3-7", "7,3-5", " 3 - 7 ", "0", "5-3", "3-x", "3,", "-3", "3-4-5", "", "03,4"];
-        for (i, caps) in caps.iter().enumerate() {
+        let specs: &[(&str, Option<&[usize]>)] = &[
+            ("3-7", Some(&[3, 4, 5, 6, 7])),
+            ("7,3-5", Some(&[7, 3, 4, 5])),
+            (" 3 - 7 ", Some(&[3, 4, 5, 6, 7])),
+            ("0", Some(&[0])),
+            ("03,4", Some(&[3, 4])),
+            ("5-3", None),
+            ("3-x", None),
+            ("3,", None),
+            ("-3", None),
+            ("3-4-5", None),
+            ("", None),
+        ];
+        for (i, &(caps, fallback)) in boards.iter().enumerate() {
             let d = Dir::new(&format!("cores{i}"));
             for (n, c) in caps.iter().enumerate() {
                 d.write(&format!("cpu/cpu{n}/cpu_capacity"), &format!("{c}\n"));
             }
             d.write("cpu/cpufreq/x", "");
-            for spec in specs {
+            for &(spec, listed) in specs {
                 d.write("device.conf", &format!("STEAMLING_BIG_CORES=\"{spec}\"\n"));
                 let board = d.board(&["device.conf"]);
-                let mut big = board.big_cores();
-                big.sort_unstable();
-                assert_eq!(big, d.cores_sh(&["device.conf"], "steamling_big_cores guess"), "{spec:?} on {caps:?}");
-                let mut listed = board.listed_cores().unwrap_or_default();
-                listed.sort_unstable();
-                assert_eq!(listed, d.cores_sh(&["device.conf"], "steamling_big_cores"), "{spec:?}");
-                assert_eq!(
-                    board.small_cores(),
-                    d.cores_sh(&["device.conf"], "steamling_small_cores"),
-                    "{spec:?} on {caps:?}"
-                );
+                let big = listed.unwrap_or(fallback);
+                let small: Vec<_> = (0..caps.len()).filter(|n| !big.contains(n)).collect();
+                assert_eq!(board.listed_cores().as_deref(), listed, "{spec:?}");
+                assert_eq!(board.big_cores(), big, "{spec:?} on {caps:?}");
+                assert_eq!(board.small_cores(), small, "{spec:?} on {caps:?}");
             }
         }
     }
