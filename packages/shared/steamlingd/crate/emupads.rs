@@ -59,28 +59,36 @@ fn rebound(text: &str, to: &Pad) -> Option<String> {
 }
 
 /// The settings that name a controller: the emulators' own, and those kept per game or as a profile.
-fn files(config: &Path, qt: &Path) -> Vec<PathBuf> {
-    let mut out = vec![config.join("Ryujinx/Config.json")];
-    let mut profiles = |folder: PathBuf| {
-        out.extend(sys::list(&folder).into_iter().filter(|n| n.ends_with(".ini")).map(|n| folder.join(n)));
-    };
+fn files(config: &Path, qt: &Path, only: Option<&str>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let profiles =
+        |folder: PathBuf| sys::list(&folder).into_iter().filter(|n| n.ends_with(".ini")).map(move |n| folder.join(n));
     for name in ["eden", "lichii"] {
-        profiles(qt.join(name).join("custom"));
-        profiles(qt.join(name).join("input"));
+        if only.is_some_and(|app| app != name) {
+            continue;
+        }
+        let dir = qt.join(name);
+        out.push(dir.join("qt-config.ini"));
+        out.extend(profiles(dir.join("input")));
+        out.extend(profiles(dir.join("custom")));
     }
-    for name in ["GCPad", "Wiimote", "Hotkeys"] {
-        profiles(config.join("dolphin-emu/Profiles").join(name));
+    if only.is_none_or(|app| app == "dolphin") {
+        for name in ["GCPad", "Wiimote", "Hotkeys"] {
+            out.extend(profiles(config.join("dolphin-emu/Profiles").join(name)));
+        }
+        out.extend(["GCPadNew.ini", "WiimoteNew.ini", "Hotkeys.ini"].map(|f| config.join("dolphin-emu").join(f)));
     }
-    out.extend(["eden", "lichii"].map(|name| qt.join(name).join("qt-config.ini")));
-    out.extend(["GCPadNew.ini", "WiimoteNew.ini", "Hotkeys.ini"].map(|f| config.join("dolphin-emu").join(f)));
-    let games = config.join("Ryujinx/games");
-    out.extend(sys::list(&games).into_iter().map(|n| games.join(n).join("Config.json")));
+    if only.is_none_or(|app| app == "ryujinx") {
+        out.push(config.join("Ryujinx/Config.json"));
+        let games = config.join("Ryujinx/games");
+        out.extend(sys::list(&games).into_iter().map(|n| games.join(n).join("Config.json")));
+    }
     out
 }
 
-fn bind(config: &Path, qt: &Path, to: &Pad) -> bool {
+fn bind(config: &Path, qt: &Path, to: &Pad, only: Option<&str>) -> bool {
     let mut fine = true;
-    for file in files(config, qt) {
+    for file in files(config, qt, only) {
         // the file itself, where a link points somewhere else
         let Ok(file) = fs::canonicalize(file) else { continue };
         let Some(text) = fs::read_to_string(&file).ok().and_then(|t| rebound(&t, to)) else { continue };
@@ -112,14 +120,18 @@ pub fn switch_config(home: &Path) -> PathBuf {
         .unwrap_or_else(|| home.join(".config"))
 }
 
-fn bind_session(pad: &Pad) -> bool {
+fn bind_session(pad: &Pad, only: Option<&str>) -> bool {
     let home = std::env::var("HOME").ok().filter(|h| !h.is_empty()).unwrap_or_else(crate::py::passwd_home);
     let home = Path::new(&home);
-    bind(&home.join(".config"), &switch_config(home), pad)
+    bind(&home.join(".config"), &switch_config(home), pad, only)
 }
 
 /// Before a start: whichever pad is there now. True unless a file couldn't be written.
-pub fn before_start() -> bool {
+pub fn before_start(app: &str, env: &[(std::ffi::OsString, std::ffi::OsString)]) -> bool {
+    // In the isolated probe process, let SDL see the same virtual pad as the emulator.
+    if let Some((key, value)) = env.iter().find(|(k, _)| k == VIRTUAL_PAD) {
+        std::env::set_var(key, value);
+    }
     // SDL adds a checksum of the pad's name to its id, which the emulators leave out.
     let guids: Vec<String> = cemuprofile::guids()
         .into_iter()
@@ -129,8 +141,10 @@ pub fn before_start() -> bool {
         })
         .collect();
     let from_steam = std::env::var_os("SteamGameId").is_some() || std::env::var_os("SteamAppId").is_some();
-    connected(&guids, from_steam).is_none_or(bind_session)
+    connected(&guids, from_steam).is_none_or(|pad| bind_session(pad, Some(app)))
 }
+
+pub const VIRTUAL_PAD: &str = "SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD";
 
 pub fn run(args: &[&str]) -> i32 {
     let pad = match args {
@@ -141,7 +155,7 @@ pub fn run(args: &[&str]) -> i32 {
             return 2;
         }
     };
-    i32::from(!bind_session(pad))
+    i32::from(!bind_session(pad, None))
 }
 
 #[cfg(test)]
@@ -194,6 +208,33 @@ mod tests {
         let ryujinx = fs::read_to_string(seeds.join("ryujinx-Config.json.in")).unwrap();
         assert!(eden.contains(STEAM.ids[0]) && ryujinx.contains(STEAM.ids[1]));
         assert!(eden.matches("engine:sdl").count() == eden.matches(STEAM.ids[0]).count());
+        let desktop = rebound(&eden, &XB360).unwrap();
+        assert_eq!(rebound(&desktop, &STEAM).unwrap(), eden);
+        for text in [&eden, &desktop] {
+            let binding = |key: &str| {
+                let key = format!("player_0_{key}=\"");
+                text.lines().find_map(|line| line.strip_prefix(&key)).unwrap()
+            };
+            for (index, name) in
+                ["b", "a", "y", "x", "l", "r", "minus", "plus", "home", "lstick", "rstick"].iter().enumerate()
+            {
+                assert!(binding(&format!("button_{name}")).starts_with(&format!("button:{index},")));
+            }
+            for dir in ["left", "right", "up", "down"] {
+                let hat = binding(&format!("button_d{dir}"));
+                assert!(hat.starts_with(&format!("direction:{dir},")) && hat.contains(",hat:0,"));
+            }
+            for (side, axis) in [("l", 0), ("r", 3)] {
+                let stick = binding(&format!("{side}stick"));
+                assert!(stick.starts_with(&format!("axis_x:{axis},axis_y:{},deadzone:0.150000,", axis + 1)));
+                let trigger = binding(&format!("button_z{side}"));
+                assert!(trigger.starts_with(&format!("axis:{},", axis + 2)) && trigger.contains("threshold:0.500000"));
+            }
+            for side in ["left", "right"] {
+                let motion = binding(&format!("motion{side}"));
+                assert!(motion.starts_with("engine:cemuhookudp,") && motion.contains("pad:0,port:26760"));
+            }
+        }
         for name in ["GCPadNew", "WiimoteNew", "Hotkeys"] {
             let ours = fs::read_to_string(seeds.join(format!("dolphin-{name}.ini.in"))).unwrap();
             assert!(!rebound(&ours, &XB360).unwrap().contains("pad 0"), "{name}");
@@ -217,7 +258,14 @@ mod tests {
         put("elsewhere.json", RYUJINX);
         put("Ryujinx/games/0100/Config.json", RYUJINX);
         std::os::unix::fs::symlink(dir.join("elsewhere.json"), dir.join("Ryujinx/Config.json")).unwrap();
-        assert!(bind(&dir, &dir, &XB360));
+        assert!(bind(&dir, &dir, &XB360, Some("lichii")));
+        for file in ["eden/qt-config.ini", "eden/input/Mine.ini", "dolphin-emu/Hotkeys.ini", "elsewhere.json"] {
+            assert!(rebound(&fs::read_to_string(dir.join(file)).unwrap(), &STEAM).is_none(), "{file}");
+        }
+        for file in ["lichii/qt-config.ini", "lichii/custom/0100.ini"] {
+            assert_eq!(fs::read_to_string(dir.join(file)).unwrap(), rebound(EDEN, &XB360).unwrap());
+        }
+        assert!(bind(&dir, &dir, &XB360, None));
         let changed = ["eden/qt-config.ini", "eden/input/Mine.ini", "elsewhere.json", "Ryujinx/games/0100/Config.json"];
         for file in
             changed.into_iter().chain(["lichii/qt-config.ini", "lichii/custom/0100.ini", "dolphin-emu/Hotkeys.ini"])
@@ -228,7 +276,7 @@ mod tests {
         assert!(fs::symlink_metadata(dir.join("Ryujinx/Config.json")).unwrap().is_symlink());
         put("xdg/lichii/input/TV.ini", EDEN);
         put("xdg/eden/qt-config.ini", EDEN);
-        assert!(bind(&dir, &dir.join("xdg"), &XB360));
+        assert!(bind(&dir, &dir.join("xdg"), &XB360, None));
         for file in ["xdg/lichii/input/TV.ini", "xdg/eden/qt-config.ini"] {
             assert!(rebound(&fs::read_to_string(dir.join(file)).unwrap(), &STEAM).is_some());
         }

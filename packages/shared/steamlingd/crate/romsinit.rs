@@ -906,6 +906,43 @@ mod tests {
     }
 
     #[test]
+    fn switch_keyboard_defaults_move_to_the_pad_once() {
+        for name in ["eden", "lichii"] {
+            let d = Dir::new(&format!("pad-import-{name}"));
+            let mut init = d.init();
+            let path = format!("home/.config/{name}/qt-config.ini");
+            let seed = fs::read_to_string(init.share.join("eden-qt-config.ini.in")).unwrap();
+            let bindings: Vec<_> = seed
+                .lines()
+                .filter(|line| line.contains("engine:sdl") || line.contains("engine:cemuhookudp"))
+                .collect();
+            assert_eq!(bindings.len(), 21);
+            let mut original = String::from("[Controls]\n");
+            for line in &bindings {
+                let (key, _) = line.split_once('=').unwrap();
+                original.push_str(&format!("{key}\\default=true\n{key}=\"engine:keyboard,code:999\"\n"));
+            }
+            original.push_str("player_1_button_a=\"mine\"\n");
+            d.write(&path, &original);
+            init.start_switch(name).unwrap();
+            let first = d.read(&path);
+            for line in bindings {
+                let (key, _) = line.split_once('=').unwrap();
+                assert!(first.lines().any(|s| s == line), "{name} {key}");
+                assert!(first.contains(&format!("{key}\\default=false\n")), "{name} {key}");
+            }
+            assert!(first.contains("player_1_button_a=\"mine\""));
+            let edited = first
+                .replace("player_0_button_b\\default=false", "player_0_button_b\\default=true")
+                .replace("button:1,engine:sdl", "button:13,engine:sdl")
+                .replace("deadzone:0.150000", "deadzone:0.230000");
+            d.write(&path, &edited);
+            init.start_switch(name).unwrap();
+            assert_eq!(d.read(&path), edited);
+        }
+    }
+
+    #[test]
     fn switch_launch_and_reset_use_the_same_config_folder() {
         let d = Dir::new("switch-xdg");
         let mut init = d.init();

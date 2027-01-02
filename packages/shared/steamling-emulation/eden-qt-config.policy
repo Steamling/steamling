@@ -2,6 +2,29 @@
 never Controls/player_0_profile_name
 never Controls/player_0_vibration_*
 never Controls/player_0_*_color_*
+# Both emulators ignore a binding while its default flag is true. On first
+# import move the pair together. A later reset in the emulator stays put.
+qt-default Controls/player_0_button_a
+qt-default Controls/player_0_button_b
+qt-default Controls/player_0_button_x
+qt-default Controls/player_0_button_y
+qt-default Controls/player_0_button_l
+qt-default Controls/player_0_button_r
+qt-default Controls/player_0_button_minus
+qt-default Controls/player_0_button_plus
+qt-default Controls/player_0_button_home
+qt-default Controls/player_0_button_lstick
+qt-default Controls/player_0_button_rstick
+qt-default Controls/player_0_button_zl
+qt-default Controls/player_0_button_zr
+qt-default Controls/player_0_button_dup
+qt-default Controls/player_0_button_ddown
+qt-default Controls/player_0_button_dleft
+qt-default Controls/player_0_button_dright
+qt-default Controls/player_0_lstick
+qt-default Controls/player_0_rstick
+qt-default Controls/player_0_motionleft
+qt-default Controls/player_0_motionright
 # Eden's own player 1 keyboard bindings. A device where Eden ran before we seeded it has these
 # with no baseline to compare against; matching them means nobody changed them, so the pad wins.
 was Controls/player_0_button_a "engine:keyboard,code:67,toggle:0"

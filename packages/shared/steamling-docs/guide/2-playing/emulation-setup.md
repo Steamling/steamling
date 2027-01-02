@@ -248,6 +248,18 @@ PlayStation and Sega buttons are where they were on the original pad: Cross is t
 the Genesis's A, B and C are Y, B and A. Nintendo systems go by the letters, as they do on the
 Switch.
 
+### Switch and Switch 2 buttons
+
+Eden and Lichii use the Nintendo layout on the handheld. With the default Steam Input
+layout, **A** is on the right, **B** at the bottom, **X** at the top and **Y** on the left.
+**Select** and **Start** are **−** and **+**. Hold both for a second to leave the game.
+The bumpers are **L** and **R**, and the triggers are **ZL** and **ZR**.
+
+In game mode Steam supplies the virtual controller. On the desktop Steamling uses the
+Xbox 360 pad from InputPlumber. You can keep your button assignments and stick dead zones
+when switching between them. If a game uses a different layout, check its input profile
+in the emulator and its Steam Input layout before resetting the controls.
+
 ### GameCube and Wii buttons
 
 The face buttons follow the letters printed on them.

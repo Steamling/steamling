@@ -411,7 +411,9 @@ impl Launch {
         let limit = Duration::from_secs(5);
         let pad = match emulator.name {
             "cemu" => sys::apart(limit, || cemuprofile::run() == 0),
-            "dolphin" | "eden" | "lichii" | "ryujinx" => sys::apart(limit, emupads::before_start),
+            "dolphin" | "eden" | "lichii" | "ryujinx" => {
+                sys::apart(limit, || emupads::before_start(emulator.name, &env))
+            }
             _ => Ok(()),
         };
         if let Err(why) = pad {
@@ -458,7 +460,7 @@ fn child_env(name: &str) -> Vec<(OsString, OsString)> {
 
 fn switch_env(name: &str, env: &mut Vec<(OsString, OsString)>) {
     // The SDL pad bound in both Qt configs is Steam's virtual controller in game mode.
-    let pad = "SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD";
+    let pad = emupads::VIRTUAL_PAD;
     if matches!(name, "eden" | "lichii") && !env.iter().any(|(k, _)| k == pad) {
         env.push((pad.into(), "1".into()));
     }
