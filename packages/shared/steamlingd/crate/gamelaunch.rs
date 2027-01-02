@@ -299,7 +299,27 @@ fn appid(args: &[OsString], env: &Env) -> Option<String> {
 
 fn is_arm(tool: Option<&str>) -> bool {
     // ARM Proton dists (arm64ec wine) ship native arm64 builtins; x86 dists don't.
-    tool.is_some_and(|t| is_dir(&py::pjoin(t, "files/lib/wine/aarch64-windows")))
+    tool.is_some_and(|t| arm_dirs(t).any(|dir| is_dir(&dir)))
+}
+
+fn arm_dirs(tool: &str) -> impl Iterator<Item = String> + '_ {
+    ["lib", "lib64"].into_iter().map(move |lib| py::pjoin(tool, &format!("files/{lib}/wine/aarch64-windows")))
+}
+
+/// Match complete Wine module names, including grouped and disabled overrides.
+fn dll_overridden(overrides: &str, name: &str) -> bool {
+    fn module(s: &str) -> &str {
+        let s = s.trim().trim_start_matches('*');
+        match s.rsplit_once('.') {
+            Some((stem, ext)) if ext.eq_ignore_ascii_case("dll") => stem,
+            _ => s,
+        }
+    }
+    let wanted = module(name);
+    overrides
+        .split(';')
+        .filter_map(|o| o.split_once('='))
+        .any(|(names, _)| names.split(',').any(|n| module(n).eq_ignore_ascii_case(wanted)))
 }
 
 /// The settings object's own type name, for Python's error text.
@@ -796,7 +816,7 @@ impl Launch {
     /// Unless the user says something about it.
     fn override_dll(&mut self, name: &str, how: &str) -> Result<(), String> {
         let overrides = self.env.get_or("WINEDLLOVERRIDES");
-        if overrides.contains(name) {
+        if dll_overridden(&overrides, name) {
             return Ok(());
         }
         let sep = if overrides.is_empty() { "" } else { ";" };
@@ -1432,7 +1452,9 @@ mod tests {
         let tool = arm_proton(&t);
         t.write("Proton 11.0 (ARM64)/files/lib/wine/aarch64-windows/ucrtbase.dll", "arm64x");
         let mut pe = vec![0u8; 0x200];
+        pe[..2].copy_from_slice(b"MZ");
         pe[0x3c] = 0x80;
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
         pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
         let compat = t.mkdir("compat");
         t.mkdir("compat/pfx/drive_c/windows/system32");
@@ -1441,6 +1463,15 @@ mod tests {
         l.heal_arm_prefix(Some(&tool)).unwrap();
         assert!(is_symlink(&t.p("compat/pfx/drive_c/windows/system32/ucrtbase.dll")));
         assert!(is_file(&t.p("compat/pfx/drive_c/windows/system32/ucrtbase.dll.amd64.bak")));
+    }
+
+    #[test]
+    fn wine_overrides_match_whole_module_names() {
+        let rules = "dxgi, *XINPUT1_3.DLL =n,b;TabTip.EXE=;foo=xinput;libxess_helper=n";
+        assert!(dll_overridden(rules, "xinput1_3"));
+        assert!(dll_overridden(rules, "tabtip.exe"));
+        assert!(!dll_overridden(rules, "xinput"));
+        assert!(!dll_overridden(rules, "libxess"));
     }
 
     #[test]

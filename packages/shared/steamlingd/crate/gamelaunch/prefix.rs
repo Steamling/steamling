@@ -9,13 +9,36 @@ const CRT_HEAL_DLLS: [&str; 1] = ["ucrtbase.dll"];
 const PE_AMD64: u32 = 0x8664;
 
 fn pe_machine(path: &str) -> Option<u32> {
-    let mut head = Vec::new();
-    fs::File::open(path).ok()?.take(4096).read_to_end(&mut head).ok()?;
-    let le = |a: usize, b: usize| -> u64 {
-        head.get(a.min(head.len())..b.min(head.len())).unwrap_or(&[]).iter().rev().fold(0, |n, &x| (n << 8) | x as u64)
-    };
-    let off = le(0x3c, 0x40) as usize;
-    Some(le(off.saturating_add(4), off.saturating_add(6)) as u32)
+    use std::os::unix::fs::FileExt;
+    let file = fs::File::open(path).ok()?;
+    let mut dos = [0; 64];
+    file.read_exact_at(&mut dos, 0).ok()?;
+    if &dos[..2] != b"MZ" {
+        return None;
+    }
+    let off = u32::from_le_bytes(dos[60..].try_into().ok()?);
+    let mut pe = [0; 6];
+    file.read_exact_at(&mut pe, off.into()).ok()?;
+    (&pe[..4] == b"PE\0\0").then(|| u16::from_le_bytes([pe[4], pe[5]]) as u32)
+}
+
+/// Leave the previous file intact on a failed or partial copy.
+pub(super) fn copy_into_prefix(src: &str, dst: &str) -> io::Result<()> {
+    let tmp = format!("{dst}.{}.tmp", std::process::id());
+    let mut input = fs::File::open(src)?;
+    let mut output = fs::File::create_new(&tmp)?;
+    io::copy(&mut input, &mut output).and_then(|_| fs::rename(&tmp, dst)).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
+}
+
+/// Publish the new link in one rename. The old DLL stays usable until then.
+fn replace_link(path: &str, builtin: &str) -> io::Result<()> {
+    let tmp = format!("{path}.steamling-{}", std::process::id());
+    std::os::unix::fs::symlink(builtin, &tmp)?;
+    fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 /// Proton links a prefix's Wine builtins to absolute paths in its own lib/wine (or lib64/wine):
@@ -75,39 +98,43 @@ impl Launch {
         let (mut moved, mut dropped) = (0, 0);
         let mut stack = vec![py::pjoin(prefix, "drive_c/windows")];
         while let Some(top) = stack.pop() {
-            let Ok(entries) = fs::read_dir(&top) else { continue };
-            for e in entries.flatten() {
-                let path = py::join(&top, &e.file_name().to_string_lossy());
-                let Ok(target) = fs::read_link(&path) else {
-                    if e.file_type().is_ok_and(|t| t.is_dir()) {
+            for e in fs::read_dir(&top)? {
+                let e = e?;
+                let kind = e.file_type()?;
+                if kind.is_dir() {
+                    if let Ok(path) = e.path().into_os_string().into_string() {
                         stack.push(path);
                     }
+                }
+                if !kind.is_symlink() {
                     continue;
-                };
-                let target = target.to_string_lossy();
-                if !builtin_link(&target) || target.starts_with(&own.0) || py::realpath(&target).starts_with(&own.1) {
+                }
+                let Ok(path) = e.path().into_os_string().into_string() else { continue };
+                let target = fs::read_link(&path)?;
+                let Some(target) = target.to_str() else { continue };
+                if !builtin_link(target) || target.starts_with(&own.0) || py::realpath(target).starts_with(&own.1) {
                     continue;
                 }
                 let rel = py::relpath(&path, prefix);
                 if templates.iter().any(|t| lexists(&py::pjoin(t, &rel))) {
                     continue;
                 }
-                let folder = parent(&target);
+                let folder = parent(target);
                 let was = name_of(&folder);
                 // the 64-bit ones are the host's: ARM's in an ARM Proton and x86's in the others
                 let arch = if was == "i386-windows" { was } else { host };
                 let ours = ["lib", "lib64"]
                     .iter()
-                    .map(|lib| py::pjoin(tool, &format!("files/{lib}/wine/{arch}/{}", name_of(&target))))
+                    .map(|lib| py::pjoin(tool, &format!("files/{lib}/wine/{arch}/{}", name_of(target))))
                     .find(|f| was.ends_with("-windows") && is_file(f));
                 if ours.is_some() && makes_copies && arch == was {
                     continue;
                 }
-                fs::remove_file(&path).at(&path)?;
                 if let Some(ours) = ours {
-                    std::os::unix::fs::symlink(ours, &path).at(&path)?;
+                    replace_link(&path, &ours).at(&path)?;
                     moved += 1;
                 } else {
+                    fs::remove_file(&path).at(&path)?;
                     dropped += 1;
                 }
             }
@@ -120,26 +147,23 @@ impl Launch {
         // files) into the prefix; wine's NATIVE arm64 services then die c000007b at boot, and
         // WINEDLLOVERRIDES=b does not recover. Re-point to the tool's arm64X builtin every launch
         // (verify/updates restore the file; a first launch converges on the second).
-        let Some(tool) = tool.filter(|t| is_arm(Some(t))) else { return Ok(()) };
+        let Some(tool) = tool else { return Ok(()) };
         let compat = self.env.get_or("STEAM_COMPAT_DATA_PATH");
         let compat = py::strip(&compat);
-        if compat.is_empty() {
+        if !compat.starts_with('/') {
             return Ok(());
         }
-        let builtin_dir = py::pjoin(tool, "files/lib/wine/aarch64-windows");
         let system32 = py::pjoin(compat, "pfx/drive_c/windows/system32");
         let err = |e: io::Error| e.to_string();
         for name in CRT_HEAL_DLLS {
             let target = py::join(&system32, name);
-            let builtin = py::join(&builtin_dir, name);
-            if !(is_file(&builtin) && is_file(&target) && !is_symlink(&target)) || pe_machine(&target) != Some(PE_AMD64)
-            {
+            let Some(builtin) = arm_dirs(tool).map(|dir| py::join(&dir, name)).find(|p| is_file(p)) else { continue };
+            if !fs::symlink_metadata(&target).is_ok_and(|m| m.is_file()) || pe_machine(&target) != Some(PE_AMD64) {
                 continue;
             }
             let bak = format!("{target}.amd64.bak");
-            py::unlink_missing_ok(&bak).map_err(err)?;
-            fs::rename(&target, &bak).map_err(|e| py::oserr(e, &target, Some(&bak)).to_string())?;
-            std::os::unix::fs::symlink(&builtin, &target).at(&target).map_err(err)?;
+            copy_into_prefix(&target, &bak).map_err(err)?;
+            replace_link(&target, &builtin).map_err(err)?;
             self.log(&format!("healed {name} (amd64 redist copy -> arm64 builtin)"));
         }
         Ok(())
@@ -152,24 +176,29 @@ impl Launch {
     pub(super) fn drop_empty_libraries(&mut self, tool: Option<&str>) -> Result<(), String> {
         let compat = self.env.get_or("STEAM_COMPAT_DATA_PATH");
         let compat = py::strip(&compat);
-        if tool.is_none() || compat.is_empty() {
+        if tool.is_none() || !compat.starts_with('/') {
             return Ok(());
         }
         let mut dropped = 0;
         for folder in ["system32", "syswow64"] {
             let folder = py::pjoin(compat, &format!("pfx/drive_c/windows/{folder}"));
             for e in fs::read_dir(&folder).into_iter().flatten().flatten() {
+                if !e.file_type().is_ok_and(|t| t.is_file()) {
+                    continue;
+                }
                 let name = e.file_name().to_string_lossy().to_lowercase();
                 let library = [".dll", ".exe", ".drv", ".sys", ".ocx", ".cpl"].iter().any(|end| name.ends_with(end));
                 // most are links, and the folder says so without a look at each
-                if library && e.file_type().is_ok_and(|t| t.is_file()) && e.metadata().is_ok_and(|m| m.len() == 0) {
+                if library && e.metadata().is_ok_and(|m| m.len() == 0) {
+                    if dropped == 0 {
+                        py::unlink_missing_ok(&py::pjoin(compat, "config_info")).map_err(|e| e.to_string())?;
+                    }
                     fs::remove_file(e.path()).map_err(|e| e.to_string())?;
                     dropped += 1;
                 }
             }
         }
         if dropped > 0 {
-            py::unlink_missing_ok(&py::pjoin(compat, "config_info")).map_err(|e| e.to_string())?;
             self.log(&format!("{dropped} empty libraries in the prefix: Proton copies them again"));
         }
         Ok(())
@@ -316,6 +345,34 @@ mod tests {
             py::strip(&fs::read_to_string(format!("{}/.steamling-last-proton", x.compat)).unwrap()),
             py::realpath(&x.current)
         );
+    }
+
+    #[test]
+    fn arm_repair_checks_the_header_and_keeps_the_original_on_failure() {
+        let t = Tmp::new("arm-lib64");
+        let tool = t.mkdir("tool");
+        let builtin = t.write("tool/files/lib64/wine/aarch64-windows/ucrtbase.dll", "arm");
+        assert!(is_arm(Some(&tool)));
+        let compat = t.mkdir("compat");
+        let target = t.write("compat/pfx/drive_c/windows/system32/ucrtbase.dll", "mine");
+        let mut l = launch(&t, &[("STEAM_COMPAT_DATA_PATH", &compat)]);
+        let mut pe = vec![0u8; 5006];
+        pe[..2].copy_from_slice(b"MZ");
+        pe[60..64].copy_from_slice(&5000u32.to_le_bytes());
+        pe[5004..].copy_from_slice(&0x8664u16.to_le_bytes());
+        fs::write(&target, &pe).unwrap();
+        l.heal_arm_prefix(Some(&tool)).unwrap();
+        assert!(!is_symlink(&target));
+        pe[5000..5004].copy_from_slice(b"PE\0\0");
+        fs::write(&target, &pe).unwrap();
+        let occupied = format!("{target}.steamling-{}", std::process::id());
+        fs::write(&occupied, "busy").unwrap();
+        assert!(l.heal_arm_prefix(Some(&tool)).is_err());
+        assert_eq!(fs::read(&target).unwrap(), pe);
+        fs::remove_file(occupied).unwrap();
+        l.heal_arm_prefix(Some(&tool)).unwrap();
+        assert_eq!(fs::read_link(&target).unwrap(), Path::new(&builtin));
+        assert_eq!(fs::read(format!("{target}.amd64.bak")).unwrap(), pe);
     }
 
     #[test]

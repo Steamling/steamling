@@ -386,7 +386,7 @@ impl Launch {
         // marker lists what we put there, so turning the upscaler off takes away only our files.
         let compat = self.env.get_or("STEAM_COMPAT_DATA_PATH");
         let compat = py::strip(&compat);
-        if compat.is_empty() {
+        if !compat.starts_with('/') {
             return Ok(());
         }
         let system32 = py::pjoin(compat, "pfx/drive_c/windows/system32");
@@ -416,25 +416,38 @@ impl Launch {
             }
             py::mkdir(&system32, 0o777, true, true).map_err(err)?;
         }
+        let previous = match fs::read_to_string(&marker) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(err(e)),
+        };
         let mut placed = Vec::new();
         for name in NS_PREFIX_DLLS {
             let src = py::pjoin(&self.sys.ns_data, &format!("dll/{name}"));
             let dst = py::join(&system32, name);
+            // A game or mod can have installed its own bridge. Only update files
+            // we placed. The loader can also find ours in NVIDIA_WINE_DLL_DIR.
+            let owned = previous.split_whitespace().any(|n| n == name);
+            if !owned && lexists(&dst) {
+                continue;
+            }
             if !is_file(&src) {
+                if owned {
+                    placed.push(name);
+                }
                 continue;
             }
             if is_symlink(&dst)
                 || !is_file(&dst)
                 || fs::read(&dst).at(&dst).map_err(err)? != fs::read(&src).at(&src).map_err(err)?
             {
-                py::unlink_missing_ok(&dst).map_err(err)?;
-                py::copyfile(&src, &dst).map_err(err)?;
+                prefix::copy_into_prefix(&src, &dst).map_err(err)?;
             }
             placed.push(name);
         }
         // The folder may be on a microSD card, where every write holds up what the game reads.
         let list = placed.join("\n") + "\n";
-        if fs::read_to_string(&marker).is_ok_and(|now| now == list) {
+        if previous == list || (previous.is_empty() && placed.is_empty()) {
             return Ok(());
         }
         fs::write(&marker, list).at(&marker).map_err(err)
@@ -736,18 +749,13 @@ impl Launch {
         let ours = py::pjoin(target, NS_WINE_DIR);
         let originals = py::pjoin(&py::pjoin(target, "originals"), id);
         let mut overrides = self.env.get_or("WINEDLLOVERRIDES");
-        let taken: Vec<String> = overrides
-            .split(';')
-            .flat_map(|o| o.split('=').next().unwrap_or("").split(','))
-            .map(|n| py::strip(n).trim_start_matches('*').trim_end_matches(".dll").to_lowercase())
-            .collect();
         let mut names: Vec<String> = Vec::new();
         for path in others {
             let file = path.rsplit('/').next().unwrap_or(path).to_lowercase();
             let name = file.trim_end_matches(".dll").to_string();
             let src = py::pjoin(&self.sys.ns_data, &format!("{NS_WINE_DIR}/{file}"));
             // a launch option that already says which one to take has the last word
-            if names.contains(&name) || taken.contains(&name) || !is_file(&src) {
+            if names.contains(&name) || dll_overridden(&overrides, &name) || !is_file(&src) {
                 continue;
             }
             py::mkdir(&ours, 0o777, true, true).map_err(err)?;
@@ -1427,6 +1435,25 @@ mod tests {
     }
 
     #[test]
+    fn the_prefix_keeps_a_bridge_we_did_not_install() {
+        let x = ns();
+        x.ship_dlss("nvngx_dlss.dll");
+        for name in NS_PREFIX_DLLS {
+            x.t.write(&format!("neuralscale/dll/{name}"), "ours");
+        }
+        let compat = x.t.mkdir("compatdata/1091500");
+        let mine = x.t.write("compatdata/1091500/pfx/drive_c/windows/system32/nvngx.dll", "mine");
+        let env = [("STEAM_COMPAT_DATA_PATH", compat.as_str())];
+        let other = format!("{compat}/pfx/drive_c/windows/system32/_nvngx.dll");
+        x.run(json!({"upscaler": "steamling"}), &env);
+        assert_eq!(fs::read_to_string(&mine).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(&other).unwrap(), "ours");
+        x.run(json!({}), &env);
+        assert_eq!(fs::read_to_string(mine).unwrap(), "mine");
+        assert!(!lexists(&other));
+    }
+
+    #[test]
     fn a_first_launch_gets_the_dlls_too() {
         let x = ns();
         x.ship_dlss("nvngx_dlss.dll");
@@ -1566,8 +1593,10 @@ mod tests {
         x.ship_dlss("libxess.dll");
         x.t.mkdir("neuralscale/wine/x86_64-windows");
         x.t.write("neuralscale/wine/x86_64-windows/libxess.dll", "ours");
-        let l = x.run(json!({"upscaler": "fsr3"}), &[("WINEDLLOVERRIDES", "libxess=n")]);
-        assert_eq!(env_of(&l, "WINEDLLOVERRIDES").as_deref(), Some("libxess=n"));
+        for rules in ["libxess=n", "dxgi,*LIBXESS.DLL="] {
+            let l = x.run(json!({"upscaler": "fsr3"}), &[("WINEDLLOVERRIDES", rules)]);
+            assert_eq!(env_of(&l, "WINEDLLOVERRIDES").as_deref(), Some(rules));
+        }
     }
 
     #[test]

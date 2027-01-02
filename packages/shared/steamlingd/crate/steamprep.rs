@@ -129,10 +129,11 @@ impl Tools {
                 or_already(if link { fs::remove_file(&dir) } else { fs::remove_dir_all(&dir) })?;
             }
         }
-        // A link to a tool that was uninstalled is a broken entry in Steam's list.
+        // Only retire links we made. A user's tool may be on an unmounted drive.
         for name in sys::list(self.list()) {
-            let link = self.list().join(name);
-            if !link.exists() && fs::symlink_metadata(&link).is_ok_and(|m| m.is_symlink()) {
+            let link = self.list().join(&name);
+            let shipped = self.shipped.join(name);
+            if fs::read_link(&link).is_ok_and(|target| target == shipped) && matches!(shipped.try_exists(), Ok(false)) {
                 or_already(fs::remove_file(&link))?;
             }
         }
@@ -176,7 +177,7 @@ impl Tools {
         fs::create_dir_all(self.list())?;
         for name in sys::list(&self.shipped) {
             let (tool, link) = (self.shipped.join(&name), self.list().join(&name));
-            if tool.is_dir() && !link.exists() {
+            if tool.is_dir() && fs::symlink_metadata(&link).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
                 or_already(symlink(&tool, &link))?;
             }
         }
@@ -327,6 +328,19 @@ mod tests {
         let d = Dir::new("full");
         d.write("package", "not a folder");
         assert!(channel(&d.0).is_err());
+    }
+
+    #[test]
+    fn an_offline_custom_proton_keeps_its_place() {
+        let d = Dir::new("offline-tool");
+        let tools = d.tools();
+        fs::create_dir_all(tools.list()).unwrap();
+        let link = tools.list().join("proton-ge");
+        let card = d.0.join("card/proton-ge");
+        symlink(&card, &link).unwrap();
+        d.write("shipped/proton-ge/compatibilitytool.vdf", "packaged");
+        assert!(tools.prepare());
+        assert_eq!(fs::read_link(link).unwrap(), card);
     }
 
     #[test]
