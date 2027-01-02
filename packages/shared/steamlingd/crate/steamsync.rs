@@ -6,6 +6,7 @@
 // shortcuts survive, and so does what Steam and the user put in ours: when it was last played, an
 // icon, whether it's hidden, launch options in front of our own.
 use crate::xml;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -62,7 +63,8 @@ fn insert(map: &mut Vec<(String, Vdf)>, key: String, value: Vdf) {
 }
 
 pub fn parse_map(data: &[u8], mut pos: usize) -> Result<(Vec<(String, Vdf)>, usize), String> {
-    let mut out = Vec::new();
+    let mut out: Vec<(String, Vdf)> = Vec::new();
+    let mut slots: HashMap<String, usize> = HashMap::new();
     loop {
         let t = *data.get(pos).ok_or("index out of range")?;
         if t == END {
@@ -72,24 +74,38 @@ pub fn parse_map(data: &[u8], mut pos: usize) -> Result<(Vec<(String, Vdf)>, usi
         let key_end = pos + data[pos..].iter().position(|&b| b == 0).ok_or("subsection not found")?;
         let key = String::from_utf8_lossy(&data[pos..key_end]).into_owned();
         pos = key_end + 1;
-        match t {
+        let value = match t {
             TYPE_MAP => {
                 let (m, p) = parse_map(data, pos)?;
-                insert(&mut out, key, Vdf::Map(m));
                 pos = p;
+                Vdf::Map(m)
             }
             TYPE_STR => {
                 let end = pos + data[pos..].iter().position(|&b| b == 0).ok_or("subsection not found")?;
                 let text = String::from_utf8(data[pos..end].to_vec());
-                insert(&mut out, key, text.map_or_else(|e| Vdf::Bytes(e.into_bytes()), Vdf::Str));
                 pos = end + 1;
+                text.map_or_else(|e| Vdf::Bytes(e.into_bytes()), Vdf::Str)
             }
             TYPE_INT => {
                 let b = data.get(pos..pos + 4).ok_or("unpack_from requires a buffer of at least 4 bytes")?;
-                insert(&mut out, key, Vdf::Int(i32::from_le_bytes([b[0], b[1], b[2], b[3]])));
                 pos += 4;
+                Vdf::Int(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             }
             _ => return Err(format!("unknown vdf type 0x{t:02x} at {pos}")),
+        };
+        // Index the library once it grows past the size of a shortcut's own field list.
+        if out.len() < 32 {
+            insert(&mut out, key, value);
+            continue;
+        }
+        if slots.is_empty() {
+            slots.extend(out.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)));
+        }
+        if let Some(&i) = slots.get(&key) {
+            out[i].1 = value;
+        } else {
+            slots.insert(key.clone(), out.len());
+            out.push((key, value));
         }
     }
 }
@@ -201,7 +217,7 @@ pub fn rom_setting(settings: &str, home: &str) -> String {
 
 /// Games steamling-roms-sync took out of the library because their microSD card is out, as
 /// "<system>/<name>" (its ~/Emulation/Library/.away).
-fn away_games(roms: &str) -> Vec<String> {
+fn away_games(roms: &str) -> HashSet<String> {
     fs::read_to_string(format!("{roms}/.away"))
         .map(|t| {
             t.lines().filter(|l| l.contains('\t')).map(|l| l.split('\t').next().unwrap_or("").to_string()).collect()
@@ -237,14 +253,13 @@ fn stem(path: &str) -> String {
 fn favorites(home: &str) -> Vec<Vdf> {
     let roms = rom_dir(home);
     let away = away_games(&roms);
+    let prefix = format!("{}/", normpath(&roms));
     let gamelists = format!("{home}/ES-DE/gamelists");
     let mut found: Vec<(String, String, String)> = Vec::new();
-    let mut lists: Vec<PathBuf> = crate::sys::list(&gamelists)
+    let lists = crate::sys::list(&gamelists)
         .into_iter()
         .map(|s| Path::new(&gamelists).join(s).join("gamelist.xml"))
-        .filter(|p| p.is_file())
-        .collect();
-    lists.sort();
+        .filter(|p| p.is_file());
     for gl in lists {
         let system = gl.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("").to_string();
         // This runs on game mode's black screen, and a scraped gamelist can run to megabytes:
@@ -278,14 +293,16 @@ fn favorites(home: &str) -> Vec<Vdf> {
             // later login with the card in. Its link in ~/Emulation/Library is gone by now
             // (steamling-roms-sync removes it and lists the game in .away); a link left in a
             // system folder roms-sync does not manage still points at the card.
-            let norm = normpath(&path);
-            let rel = norm.strip_prefix(&format!("{}/", normpath(&roms))).unwrap_or("..");
-            let key = rel.split('/').take(2).collect::<Vec<_>>().join("/");
-            let on_card = away.contains(&key)
-                || fs::read_link(&path).is_ok_and(|t| t.to_string_lossy().starts_with("/run/media/"));
-            if !Path::new(&path).exists() && !on_card && !path.starts_with("/run/media/") {
-                eprintln!("[steamling-steam-sync] favorite missing on disk, skipped: {path}");
-                continue;
+            if !path.starts_with("/run/media/") && !Path::new(&path).exists() {
+                let norm = normpath(&path);
+                let rel = norm.strip_prefix(&prefix).unwrap_or("..");
+                let key = rel.split('/').take(2).collect::<Vec<_>>().join("/");
+                if !away.contains(&key)
+                    && !fs::read_link(&path).is_ok_and(|t| t.to_string_lossy().starts_with("/run/media/"))
+                {
+                    eprintln!("[steamling-steam-sync] favorite missing on disk, skipped: {path}");
+                    continue;
+                }
             }
             let name = game.findtext("name").unwrap_or("").trim().to_string();
             let name = if name.is_empty() { stem(&path) } else { name };
@@ -296,11 +313,14 @@ fn favorites(home: &str) -> Vec<Vdf> {
     // so two favorites with one name (Tetris on gb and nes) would share an appid, and with it
     // their artwork and play time. Those get their system in the name; the rest keep theirs, so
     // existing shortcuts keep their appids.
-    let count = |n: &str| found.iter().filter(|(_, m, _)| m == n).count();
+    let mut counts = HashMap::new();
+    for (_, name, _) in &found {
+        *counts.entry(name).or_insert(0usize) += 1;
+    }
     found
         .iter()
         .map(|(system, name, path)| {
-            let title = if count(name) > 1 { format!("{name} ({system})") } else { name.clone() };
+            let title = if counts[name] > 1 { format!("{name} ({system})") } else { name.clone() };
             // Steam hands the launch options to a shell, so the path is quoted for one: inside plain
             // double quotes a "$" or a backtick in a ROM's name was expanded and the ROM not found.
             make_entry(home, &title, &format!("\"{PLAY}\""), &format!("{LAUNCH} {system} {}", shell_quote(path)))
@@ -405,7 +425,7 @@ fn sync(cfgdir: &Path, desired: &[Vdf]) -> std::io::Result<()> {
     let owned = |v: &Vdf| matches!(v.get("DevkitGameID"), Some(Vdf::Str(s)) if s == OWNER);
     let kept: Vec<Vdf> = shortcuts
         .iter()
-        .map(|(_, v)| v.clone())
+        .map(|(_, v)| v)
         .filter(|v| matches!(v, Vdf::Map(_)))
         .filter(|v| !owned(v))
         .filter(|v| {
@@ -416,11 +436,24 @@ fn sync(cfgdir: &Path, desired: &[Vdf]) -> std::io::Result<()> {
             };
             name.to_lowercase() != "es-de"
         })
+        .cloned()
         .collect();
-    let before = |new: &Vdf| shortcuts.iter().map(|(_, v)| v).find(|v| owned(v) && v.get("appid") == new.get("appid"));
-    let ours = desired.iter().map(|new| before(new).map_or_else(|| new.clone(), |old| renewed(old, new)));
+    let mut previous = HashMap::new();
+    for (_, entry) in &shortcuts {
+        if let Some(Vdf::Int(id)) = entry.get("appid").filter(|_| owned(entry)) {
+            previous.entry(*id).or_insert(entry);
+        }
+    }
+    let ours = desired.iter().map(|new| {
+        let old = match new.get("appid") {
+            Some(Vdf::Int(id)) => previous.get(id),
+            _ => None,
+        };
+        old.map_or_else(|| new.clone(), |old| renewed(old, new))
+    });
+    let untouched = kept.len();
     let merged: Vec<(String, Vdf)> =
-        kept.iter().cloned().chain(ours).enumerate().map(|(i, e)| (i.to_string(), e)).collect();
+        kept.into_iter().chain(ours).enumerate().map(|(i, e)| (i.to_string(), e)).collect();
     let mut blob = vec![TYPE_MAP];
     blob.extend_from_slice(b"shortcuts\0");
     dump_map(&merged, &mut blob);
@@ -434,7 +467,7 @@ fn sync(cfgdir: &Path, desired: &[Vdf]) -> std::io::Result<()> {
     fs::write(&tmp, &blob).and_then(|()| fs::rename(&tmp, &path)).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })?;
-    println!("[steamling-steam-sync] {account}: {} steamling entries + {} untouched", desired.len(), kept.len());
+    println!("[steamling-steam-sync] {account}: {} steamling entries + {untouched} untouched", desired.len());
     Ok(())
 }
 
@@ -507,6 +540,19 @@ mod tests {
         assert_eq!(stem("/r/x/.hidden"), ".hidden");
         assert_eq!(stem("/r/x/a.b.c"), "a.b");
         assert_eq!(normpath("/a//b/./c/../d"), "/a/b/d");
+    }
+
+    #[test]
+    fn large_maps_keep_the_first_position_and_last_value() {
+        let mut entries: Vec<_> = (0..100).map(|i| (i.to_string(), Vdf::Int(i))).collect();
+        entries.push(("2".into(), Vdf::Int(101)));
+        entries.push(("97".into(), Vdf::Int(102)));
+        let mut bytes = Vec::new();
+        dump_map(&entries, &mut bytes);
+        entries.truncate(100);
+        entries[2].1 = Vdf::Int(101);
+        entries[97].1 = Vdf::Int(102);
+        assert_eq!(parse_map(&bytes, 0).unwrap(), (entries, bytes.len()));
     }
 
     #[test]

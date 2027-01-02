@@ -375,7 +375,7 @@ impl Init {
             if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX) } != 0 {
                 return false;
             }
-            seedmerge::run(&args) == 0
+            seedmerge::run_in(&args, &self.home.to_string_lossy(), &self.state.to_string_lossy()) == 0
         });
     }
 
@@ -974,6 +974,7 @@ mod tests {
             init.start_switch(name).unwrap();
             assert!(d.read(&path).contains("\nuse_vsync=2\n"));
             assert!(d.read(&path).contains("use_vsync\\default=false"));
+            assert!(init.baseline_of(&d.0.join(&path)).is_file());
             d.write(&path, &d.read(&path).replace("use_vsync=2", "use_vsync=1"));
             init.start_switch(name).unwrap();
             assert!(d.read(&path).contains("\nuse_vsync=1\n"));

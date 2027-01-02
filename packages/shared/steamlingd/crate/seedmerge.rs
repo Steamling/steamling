@@ -330,14 +330,22 @@ struct LineDoc {
     syntax: Syntax,
     lines: Vec<String>,
     keys: Vec<(String, Vec<usize>)>,
-    section_of: Vec<(String, Option<String>)>,
+    place: HashMap<String, usize>,
+    section_of: Vec<Option<String>>,
     section_end: Vec<(Option<String>, usize)>,
 }
 
 impl LineDoc {
     fn new(data: &[u8], syntax: Syntax) -> LineDoc {
         let lines = decode(data).split('\n').map(str::to_string).collect();
-        let mut d = LineDoc { syntax, lines, keys: Vec::new(), section_of: Vec::new(), section_end: Vec::new() };
+        let mut d = LineDoc {
+            syntax,
+            lines,
+            keys: Vec::new(),
+            place: HashMap::new(),
+            section_of: Vec::new(),
+            section_end: Vec::new(),
+        };
         d.index();
         d
     }
@@ -352,7 +360,7 @@ impl LineDoc {
 
     fn index(&mut self) {
         let mut keys: Vec<(String, Vec<usize>)> = Vec::new();
-        let mut section_of: Vec<(String, Option<String>)> = Vec::new();
+        let mut section_of = Vec::new();
         let mut section_end: Vec<(Option<String>, usize)> = Vec::new();
         let set_end = |ends: &mut Vec<(Option<String>, usize)>, sec: &Option<String>, i: usize| match ends
             .iter_mut()
@@ -362,7 +370,8 @@ impl LineDoc {
             None => ends.push((sec.clone(), i)),
         };
         // where each key is in the two lists: retroarch.cfg has more than 3000
-        let mut place: HashMap<String, usize> = HashMap::new();
+        let mut place = std::mem::take(&mut self.place);
+        place.clear();
         let mut section: Option<String> = None;
         for (i, line) in self.lines.iter().enumerate() {
             let s = trim(line);
@@ -387,19 +396,20 @@ impl LineDoc {
                 };
                 if let Some(&at) = place.get(&key) {
                     keys[at].1.push(i);
-                    section_of[at].1 = section.clone();
+                    section_of[at] = section.clone();
                 } else {
                     place.insert(key.clone(), keys.len());
-                    keys.push((key.clone(), vec![i]));
-                    section_of.push((key, section.clone()));
+                    keys.push((key, vec![i]));
+                    section_of.push(section.clone());
                 }
             }
         }
+        self.place = place;
         (self.keys, self.section_of, self.section_end) = (keys, section_of, section_end);
     }
 
     fn idx(&self, key: &str) -> Option<&Vec<usize>> {
-        self.keys.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+        self.place.get(key).map(|&i| &self.keys[i].1)
     }
 
     fn order(&self) -> Vec<String> {
@@ -452,7 +462,7 @@ impl LineDoc {
 
     fn add(&mut self, key: &str, seed: &LineDoc) {
         let new: Vec<String> = seed.idx(key).unwrap().iter().map(|&i| seed.lines[i].clone()).collect();
-        let section = seed.section_of.iter().find(|(k, _)| k == key).and_then(|(_, s)| s.clone());
+        let section = seed.section_of[seed.place[key]].clone();
         let end = |sec: &Option<String>| self.section_end.iter().find(|(s, _)| s == sec).map(|(_, e)| *e);
         let at = if section.is_some() && end(&section).is_none() {
             while self.lines.last().is_some_and(|l| trim(l).is_empty()) {
@@ -959,6 +969,15 @@ fn usage_error(msg: &str) -> i32 {
 }
 
 pub fn run(args: &[&str]) -> i32 {
+    let home = std::env::var("HOME").unwrap_or_else(|_| crate::py::passwd_home());
+    let state = std::env::var("XDG_STATE_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| crate::py::join(&home, ".local/state"));
+    run_in(args, &home, &state)
+}
+
+pub fn run_in(args: &[&str], home: &str, state: &str) -> i32 {
     let (mut cls, mut format, mut policy, mut mode, mut dry, mut baseline) =
         (None, None, None, "add-only".to_string(), false, None);
     let mut positional = Vec::new();
@@ -1008,20 +1027,12 @@ pub fn run(args: &[&str]) -> i32 {
     if positional.len() > 2 {
         return usage_error(&format!("unrecognized arguments: {}", positional[2..].join(" ")));
     }
-    let home = match std::env::var("HOME") {
-        Ok(h) => h,
-        Err(_) => crate::py::passwd_home(),
-    };
     let home = match home.trim_end_matches('/') {
         "" => "/".to_string(),
         h => h.to_string(),
     };
-    let state = std::env::var("XDG_STATE_HOME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| crate::py::join(&home, ".local/state"));
     let escapes = matches!(format.as_deref(), Some("ini" | "racfg" | "esxml" | "yml")) && cls == "b";
-    let c = Ctx { base_dir: crate::py::join(&state, "steamling/seed-baseline"), home, dry, escapes };
+    let c = Ctx { base_dir: crate::py::join(state, "steamling/seed-baseline"), home, dry, escapes };
     let fb = baseline.filter(|b| Path::new(b).exists());
     let (src, dst) = (&positional[0], &positional[1]);
     let result = if cls == "a" {

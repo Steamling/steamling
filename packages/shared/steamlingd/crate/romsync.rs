@@ -95,7 +95,7 @@ fn nothing(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::EACCES | libc::ELOOP))
 }
 
-/// The names in a folder that aren't hidden, sorted. All of them or an error: games on a drive that
+/// The names in a folder that aren't hidden. All of them or an error: games on a drive that
 /// fails aren't gone.
 fn names(dir: &Path) -> io::Result<Vec<OsString>> {
     let entries = match fs::read_dir(dir) {
@@ -104,7 +104,6 @@ fn names(dir: &Path) -> io::Result<Vec<OsString>> {
     };
     let mut v = entries.map(|e| e.map(|e| e.file_name())).collect::<io::Result<Vec<_>>>()?;
     v.retain(|n| !hidden(n));
-    v.sort();
     Ok(v)
 }
 
@@ -141,8 +140,10 @@ pub fn sync(emu: &Path, cards: &Path, mounts: &dyn Fn() -> HashSet<PathBuf>) -> 
     // gets what is on it listed.
     let mut sources = vec![local.clone()];
     let now = mounts();
-    let mounted: Vec<PathBuf> =
+    let mut mounted: Vec<PathBuf> =
         names(cards).unwrap_or_default().into_iter().map(|n| cards.join(n)).filter(|d| now.contains(d)).collect();
+    // Only card priority depends on directory order. Systems and games go into ordered trees.
+    mounted.sort_unstable();
     for card in &mounted {
         let roms = card.join("Emulation/ROMs");
         if fs::create_dir_all(&roms).is_ok() || is_dir(&roms)? {
@@ -172,8 +173,7 @@ pub fn sync(emu: &Path, cards: &Path, mounts: &dyn Fn() -> HashSet<PathBuf>) -> 
             match (names(&dir), &mut wanted) {
                 (Ok(names), Some(wanted)) => {
                     for name in names {
-                        let game = dir.join(&name);
-                        wanted.entry(name).or_insert(game); // the handheld's copy wins
+                        wanted.entry(name).or_insert_with_key(|n| dir.join(n)); // the handheld's copy wins
                     }
                 }
                 (Err(e), _) => {
@@ -205,9 +205,8 @@ pub fn sync(emu: &Path, cards: &Path, mounts: &dyn Fn() -> HashSet<PathBuf>) -> 
         if known {
             let _ = fs::create_dir_all(&dir);
         }
-        let Some(wanted) = games.remove(system).unwrap_or(Some(BTreeMap::new())) else { continue };
-        // What's in Library's folder now: links with their targets, and real files, left alone.
-        let mut there: HashSet<OsString> = HashSet::new();
+        let Some(mut wanted) = games.remove(system).unwrap_or(Some(BTreeMap::new())) else { continue };
+        // Cross off games already there so only missing links remain.
         let Ok(entries) = fs::read_dir(&dir) else { continue };
         // a system folder that is itself a link is the user's, and so is everything in it
         let ours = fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir());
@@ -219,13 +218,13 @@ pub fn sync(emu: &Path, cards: &Path, mounts: &dyn Fn() -> HashSet<PathBuf>) -> 
                 None
             };
             let Some(target) = target else {
-                there.insert(name);
+                wanted.remove(&name);
                 continue;
             };
             let keep = wanted.get(&name) == Some(&target)
                 || (!known && !target.starts_with(&local) && !target.starts_with(cards));
             if keep {
-                there.insert(name);
+                wanted.remove(&name);
                 continue;
             }
             // Points at another copy now (the card's, before the handheld had one), or at a game no
@@ -236,10 +235,8 @@ pub fn sync(emu: &Path, cards: &Path, mounts: &dyn Fn() -> HashSet<PathBuf>) -> 
             }
         }
         for (name, game) in &wanted {
-            if !there.contains(name) {
-                // Another sync (a card event while ES-DE starts) may have just made it.
-                let _ = symlink(game, dir.join(name));
-            }
+            // Another sync (a card event while ES-DE starts) may have just made it.
+            let _ = symlink(game, dir.join(name));
         }
     }
 
