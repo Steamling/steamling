@@ -351,6 +351,13 @@ Steamling sets Lichii to run the game's code directly on the handheld's processo
 that **NCE**. If a game crashes or misbehaves, try **Dynarmic** under **CPU → Backend** in the
 game's **Properties**.
 
+For **Ocarina of Time**, Steamling sets Lichii's anti-aliasing to **No sharpening**.
+On supported game updates this lets Vulkan skip the game's expensive smoothing and
+sharpening passes. Edges can look rougher and dark scenes can show bands. To compare,
+choose **Game** under **Anti-aliasing** in the game's **Properties** and restart it.
+When Lichii replaces the pass it logs `anti-aliasing network bypassed` in
+`~/.local/share/lichii/log/eden_log.txt`.
+
 On the Retroid Pocket 6, Switch 2 games launched from ES-DE or Steam favorites give the Adreno
 larger batches of draws and let idle emulated cores sleep. Original Switch games keep Lichii's
 own settings. If a game stutters, you can compare one change at a time by adding either line

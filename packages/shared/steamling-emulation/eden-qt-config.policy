@@ -84,6 +84,8 @@ was LibraryApplet/console_debug_overlay\default true
 # flag is true, set both lines together. A handheld Switch 2 already draws for a 1080p screen.
 qt-default System/use_docked_mode
 qt-default Cpu/cpu_backend
+# Lichii checks Ocarina's title ID before replacing its anti-aliasing pass.
+qt-default Renderer/oot_anti_aliasing
 # The controller can't answer Lichii's question before the game starts.
 qt-default UI/show_low_ram_warning
 was UI/show_low_ram_warning true

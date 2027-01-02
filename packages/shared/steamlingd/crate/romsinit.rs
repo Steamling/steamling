@@ -960,6 +960,25 @@ mod tests {
     }
 
     #[test]
+    fn only_lichii_gets_the_ocarina_setting_and_a_later_choice_stays() {
+        let d = Dir::new("ocarina");
+        let mut init = d.init();
+        let file = "home/.config/lichii/qt-config.ini";
+        let game = "oot_anti_aliasing\\default=true\noot_anti_aliasing=0";
+        let lighter = "oot_anti_aliasing\\default=false\noot_anti_aliasing=1";
+        d.write(file, &format!("[Renderer]\n{game}\n"));
+        init.start_switch("lichii").unwrap();
+        let merged = d.read(file);
+        assert!(merged.contains(lighter));
+        assert_eq!(merged.matches("[Renderer]").count(), 1);
+        assert!(!d.read("work/new/qt-config.ini").contains("oot_anti_aliasing"));
+        let chosen = merged.replace(lighter, game);
+        d.write(file, &chosen);
+        init.start_switch("lichii").unwrap();
+        assert_eq!(d.read(file), chosen);
+    }
+
+    #[test]
     fn lichii_gets_edens_settings_and_its_own_defaults_corrected() {
         const INI: &str = "home/.config/lichii/qt-config.ini";
         let wrote = |docked: u8, cpu: u8| {

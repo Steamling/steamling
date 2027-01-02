@@ -1,3 +1,7 @@
+[Renderer]
+oot_anti_aliasing\default=false
+oot_anti_aliasing=1
+
 [System]
 use_docked_mode\default=false
 use_docked_mode=0
