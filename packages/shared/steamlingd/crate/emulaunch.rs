@@ -233,9 +233,12 @@ impl Launch {
         args: &[OsString],
         environment: &[(OsString, OsString)],
     ) -> std::io::Result<File> {
-        const WORTH_KNOWING: [&str; 14] = [
+        const WORTH_KNOWING: [&str; 17] = [
             "EDEN_NX2_FLUSH_DRAWS=",
             "EDEN_NX2_IDLE_SPIN_US=",
+            "EDEN_NX2_TURNIP_TIMELINE=",
+            "PATH=",
+            "FUSERMOUNT_PROG=",
             "LANG",
             "LC_",
             "DISPLAY=",
@@ -450,10 +453,7 @@ impl Launch {
 /// it starts, and points Turnip at a file of debug flags: features for the Frame's displays that
 /// every Vulkan call would pass through. Any other layer asked for stays.
 fn child_env(name: &str) -> Vec<(OsString, OsString)> {
-    let mut env = clean_env(std::env::vars_os().collect(), |name| {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        std::env::split_paths(&path).any(|d| executable(&d.join(name)))
-    });
+    let mut env = clean_env(std::env::vars_os().collect());
     switch_env(name, &mut env);
     env
 }
@@ -492,7 +492,7 @@ fn switch2_env(env: &mut Vec<(OsString, OsString)>, exe: &Path, config: &Path) {
     }
 }
 
-fn clean_env(env: Vec<(OsString, OsString)>, on_path: impl Fn(&str) -> bool) -> Vec<(OsString, OsString)> {
+fn clean_env(env: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
     const STEAMS: [&str; 3] = ["LD_PRELOAD", "LD_LIBRARY_PATH", "TU_DEBUG_FILE"];
     const FRAME_LAYERS: [&[u8]; 3] = [b"VK_LAYER_VALVE_rpo", b"VK_LAYER_VALVE_fdm_injection", b""];
     let mut out: Vec<(OsString, OsString)> = Vec::with_capacity(env.len() + 1);
@@ -510,12 +510,16 @@ fn clean_env(env: Vec<(OsString, OsString)>, on_path: impl Fn(&str) -> bool) -> 
         }
         out.push((key, value));
     }
-    // An AppImage mounts itself with fusermount, and looks for it on PATH. Where the PATH Steam hands
-    // out has neither one, point it at the system's.
-    let system = "/usr/bin/fusermount";
-    if !on_path("fusermount3") && !on_path("fusermount") && executable(Path::new(system)) {
-        out.retain(|(k, _)| k != "FUSERMOUNT_PROG");
-        out.push(("FUSERMOUNT_PROG".into(), system.into()));
+    // Steam shortcuts can arrive without the system tools on PATH. The
+    // AppImage needs fusermount3 and its startup hooks call mkdir and ln.
+    if let Some((_, path)) = out.iter_mut().find(|(k, _)| k == "PATH") {
+        if path.is_empty() {
+            *path = "/usr/bin:/bin".into();
+        } else if !std::env::split_paths(&path).any(|p| p == Path::new("/usr/bin")) {
+            path.push(":/usr/bin");
+        }
+    } else {
+        out.push(("PATH".into(), "/usr/bin:/bin".into()));
     }
     out
 }
@@ -752,18 +756,21 @@ mod tests {
         let env = |pairs: &[(&str, &str)]| -> Vec<(OsString, OsString)> {
             pairs.iter().map(|(k, v)| (k.into(), v.into())).collect()
         };
-        let got = clean_env(
-            env(&[
-                ("HOME", "/h"),
-                ("LD_PRELOAD", "overlay.so"),
-                ("LD_LIBRARY_PATH", "/steam"),
-                ("TU_DEBUG_FILE", "/x"),
-                ("VK_INSTANCE_LAYERS", "VK_LAYER_VALVE_rpo:VK_LAYER_mine:VK_LAYER_VALVE_fdm_injection"),
-            ]),
-            |_| true,
-        );
-        assert_eq!(got, env(&[("HOME", "/h"), ("VK_INSTANCE_LAYERS", "VK_LAYER_mine")]));
-        assert_eq!(clean_env(env(&[("VK_INSTANCE_LAYERS", "VK_LAYER_VALVE_rpo")]), |_| true), env(&[]));
+        let got = clean_env(env(&[
+            ("HOME", "/h"),
+            ("LD_PRELOAD", "overlay.so"),
+            ("LD_LIBRARY_PATH", "/steam"),
+            ("TU_DEBUG_FILE", "/x"),
+            ("VK_INSTANCE_LAYERS", "VK_LAYER_VALVE_rpo:VK_LAYER_mine:VK_LAYER_VALVE_fdm_injection"),
+        ]));
+        assert_eq!(got, env(&[("HOME", "/h"), ("VK_INSTANCE_LAYERS", "VK_LAYER_mine"), ("PATH", "/usr/bin:/bin")]));
+        assert_eq!(clean_env(env(&[("VK_INSTANCE_LAYERS", "VK_LAYER_VALVE_rpo")])), env(&[("PATH", "/usr/bin:/bin")]));
+        for (given, expected) in
+            [("", "/usr/bin:/bin"), ("/steam/bin", "/steam/bin:/usr/bin"), ("/usr/bin:/custom", "/usr/bin:/custom")]
+        {
+            let with_path = |p: &str| env(&[("PATH", p), ("FUSERMOUNT_PROG", "/custom/mount")]);
+            assert_eq!(clean_env(with_path(given)), with_path(expected));
+        }
     }
 
     #[test]
