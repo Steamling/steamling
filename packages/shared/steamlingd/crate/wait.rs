@@ -112,6 +112,40 @@ impl Folders {
     }
 }
 
+/// Arm before reading the settings. Rebuild after each wake, since a rename
+/// replaces the watched inode and a missing file needs a directory watch.
+pub struct Changes(OwnedFd);
+
+impl Changes {
+    pub fn watch(paths: &[&Path]) -> io::Result<Self> {
+        let folders = Folders::new()?;
+        for path in paths {
+            let name = CString::new(path.as_os_str().as_bytes())?;
+            let events = libc::IN_CLOSE_WRITE | libc::IN_ATTRIB | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
+            // SAFETY: the descriptor is open and the name is NUL-terminated.
+            if unsafe { libc::inotify_add_watch(folders.0.as_raw_fd(), name.as_ptr(), events) } < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::NotFound {
+                    return Err(e);
+                }
+                folders.watch(path)?;
+                // Created between the two watches. Don't sleep on an unwatched file.
+                if path.try_exists()? {
+                    return Err(e);
+                }
+            }
+        }
+        Ok(Self(folders.0))
+    }
+
+    pub fn wait(self, scheduler: &Process, game: Option<&Process>) -> io::Result<()> {
+        let poll = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let mut fds =
+            [poll(self.0.as_raw_fd()), poll(scheduler.0.as_raw_fd()), poll(game.map_or(-1, |p| p.0.as_raw_fd()))];
+        sys::poll_until_woken(&mut fds)
+    }
+}
+
 /// Waits until every path is there (`any`: one of them) or the process has ended, for as long as it
 /// takes without a `limit`. False when the time is up, or when this was told to stop.
 pub fn until(paths: &[&Path], any: bool, process: Option<&Process>, limit: Option<Duration>) -> io::Result<bool> {
@@ -246,6 +280,59 @@ mod tests {
             timed(|| fs::rename(dir.join("b.part"), &b).unwrap(), || until(&[&a, &b], false, None, LONG).unwrap());
         assert!(there);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn settings_wake_on_creation_writes_replacement_and_removal() {
+        let dir = folder("changes");
+        let mode = dir.join("mode");
+        let game = dir.join("game");
+        let ready = |changes: &Changes| {
+            let mut fd = libc::pollfd { fd: changes.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: one open descriptor, only checked for readiness.
+            unsafe { libc::poll(&mut fd, 1, 0) == 1 }
+        };
+        for step in 0..5 {
+            let changes = Changes::watch(&[&mode, &game]).unwrap();
+            assert!(!ready(&changes));
+            match step {
+                0 => fs::write(&mode, "balanced").unwrap(),
+                1 => fs::write(&game, "42 - powersave").unwrap(),
+                2 => fs::write(&game, "42 - performance").unwrap(),
+                3 => {
+                    let tmp = dir.join("new");
+                    fs::write(&tmp, "powersave").unwrap();
+                    assert!(!ready(&changes));
+                    fs::rename(tmp, &mode).unwrap();
+                }
+                _ => fs::remove_file(&game).unwrap(),
+            }
+            assert!(ready(&changes), "step {step}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_game_or_scheduler_exit_wakes_the_supervisor() {
+        let dir = folder("game-exit");
+        for game_first in [true, false] {
+            let mut child = Command::new("true").spawn().unwrap();
+            let short = Process::open(child.id() as _).unwrap().unwrap();
+            let mut guard = Command::new("sleep").arg("5").spawn().unwrap();
+            let long = Process::open(guard.id() as _).unwrap().unwrap();
+            let changes = Changes::watch(&[&dir.join("mode")]).unwrap();
+            child.wait().unwrap();
+            if game_first {
+                changes.wait(&long, Some(&short)).unwrap();
+            } else {
+                changes.wait(&short, Some(&long)).unwrap();
+            }
+            let timed_out = guard.try_wait().unwrap().is_some();
+            let _ = guard.kill();
+            guard.wait().unwrap();
+            assert!(!timed_out);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

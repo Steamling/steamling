@@ -181,6 +181,40 @@ pub fn catch_wake() {
     }
 }
 
+/// Block until a descriptor or a signal wakes us. Block signals across the
+/// flag check and let ppoll unblock them atomically as it starts waiting.
+pub fn poll_until_woken(fds: &mut [libc::pollfd]) -> std::io::Result<()> {
+    // SAFETY: both signal sets live through ppoll. Restore the calling thread's
+    // mask on every path after blocking, including a failed or interrupted wait.
+    unsafe {
+        let mut block: libc::sigset_t = std::mem::zeroed();
+        let mut old: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut block);
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGUSR1] {
+            libc::sigaddset(&mut block, signal);
+        }
+        let err = libc::pthread_sigmask(libc::SIG_BLOCK, &block, &mut old);
+        if err != 0 {
+            return Err(std::io::Error::from_raw_os_error(err));
+        }
+        let result = if !stopping()
+            && !WAKE.swap(false, Ordering::SeqCst)
+            && libc::ppoll(fds.as_mut_ptr(), fds.len() as _, std::ptr::null(), &old) < 0
+        {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        } else {
+            Ok(())
+        };
+        libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+        result
+    }
+}
+
 /// Sleeps for `d`, returning early if a stop signal arrives, or SIGUSR1 once `catch_wake` is on.
 pub fn sleep_unless_stopped(d: Duration) {
     let mut ts = libc::timespec { tv_sec: d.as_secs() as _, tv_nsec: d.subsec_nanos() as _ };

@@ -6,6 +6,7 @@
 //                                            running scheduler switch to it at once
 use crate::fan::GAME_MODE_FILE;
 use crate::sys::{self, Result};
+use crate::wait::{Changes, Process};
 use std::fs;
 use std::path::Path;
 use std::process::{Child, Command};
@@ -25,7 +26,7 @@ fn saved(text: Option<&str>) -> &str {
 }
 
 /// A running game's own mode ("<pid> <fan> <lavd> <appid>"), else the saved one.
-fn wanted(game: Option<&str>, saved_text: Option<&str>, alive: impl Fn(&str) -> bool) -> String {
+fn wanted(game: Option<&str>, saved_text: Option<&str>, alive: impl FnOnce(&str) -> bool) -> String {
     if let Some(line) = game.and_then(|t| t.lines().next()) {
         let words: Vec<&str> = line.split_whitespace().collect();
         if let (Some(pid), Some(m)) = (words.first(), words.get(2)) {
@@ -49,13 +50,27 @@ pub fn run() -> Result<()> {
     sys::catch_stop();
     // steamling-lavd-mode's way to say the mode changed
     sys::catch_wake();
-    let alive = |pid: &str| pid.bytes().all(|b| b.is_ascii_digit()) && Path::new("/proc").join(pid).is_dir();
     let mut child: Option<Child> = None;
     let mut running = String::new();
     while !sys::stopping() {
+        let mut changes = Changes::watch(&[Path::new(GAME_MODE_FILE), Path::new(MODE_FILE)]).ok();
         let game = fs::read_to_string(GAME_MODE_FILE).ok();
         let saved_text = fs::read_to_string(MODE_FILE).ok();
-        let want = wanted(game.as_deref(), saved_text.as_deref(), alive);
+        let mut player = None;
+        let want = wanted(game.as_deref(), saved_text.as_deref(), |pid| {
+            let Some(id) = pid.parse::<libc::pid_t>().ok().filter(|&i| i > 0) else { return false };
+            match Process::open(id) {
+                Ok(Some(p)) if !p.ends_within(Duration::ZERO) => {
+                    player = Some(p);
+                    true
+                }
+                Ok(_) => false, // gone or already a zombie
+                Err(_) => {
+                    changes = None;
+                    Path::new("/proc").join(pid).is_dir()
+                }
+            }
+        });
         // scx_lavd ending on its own (a BPF load that fails on this kernel, or the kernel ejecting
         // it) ends the unit too, so systemd's restart limit applies instead of a reload every 3 s.
         if want == running {
@@ -73,6 +88,15 @@ pub fn run() -> Result<()> {
                     .map_err(|e| format!("{SCX_LAVD}: {e}"))?,
             );
             running = want;
+        }
+        // No periodic reads while the scheduler, game and settings stay put.
+        // Keep the old interval if a watch or pidfd is unavailable.
+        if let (Some(changes), Some(c)) = (changes, &child) {
+            if let Ok(Some(scheduler)) = Process::open(c.id() as libc::pid_t) {
+                if changes.wait(&scheduler, player.as_ref()).is_ok() {
+                    continue;
+                }
+            }
         }
         sys::sleep_unless_stopped(TICK);
     }
