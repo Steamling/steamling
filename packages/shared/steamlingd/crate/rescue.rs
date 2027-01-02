@@ -84,8 +84,15 @@ impl Buttons {
     }
 
     fn both(&mut self) -> bool {
-        self.devices.retain(|_, d| d.key_down(KEYS[0]).is_some());
-        KEYS.iter().all(|&k| self.devices.values().any(|d| d.key_down(k) == Some(true)))
+        let mut down = [false; 2];
+        self.devices.retain(|_, d| {
+            let Some(keys) = d.keys_down() else { return false };
+            for (held, code) in down.iter_mut().zip(KEYS) {
+                *held |= evdev::bit(&keys, code);
+            }
+            true
+        });
+        down == [true; 2]
     }
 }
 
@@ -158,19 +165,32 @@ fn roll_back() -> std::result::Result<(), String> {
 }
 
 pub fn run() -> Result<()> {
-    let (started, mut scanned) = (monotonic(), None);
+    let started = monotonic();
+    let mut changes = evdev::new_devices();
+    let mut checked = started;
     let (mut buttons, mut hold) = (Buttons::default(), Hold::default());
+    buttons.scan();
     loop {
         let now = monotonic();
         // One that's being held when the time is up still counts.
         if now - started >= WINDOW && hold.since.is_none() {
             return Ok(());
         }
-        if scanned.is_none_or(|t| now - t >= RESCAN) {
-            buttons.scan();
-            scanned = Some(now);
+        if now - checked >= RESCAN {
+            // InputPlumber may replace a node under the same name. Reopen it
+            // once the old descriptor has gone, even if creation came first.
+            if changes.is_none() || changes.as_ref().is_some_and(evdev::drain_changes) {
+                changes = evdev::new_devices();
+                buttons.scan();
+            }
+            checked = now;
         }
-        match hold.look(buttons.both(), now) {
+        let count = buttons.devices.len();
+        let both = buttons.both();
+        if buttons.devices.len() != count {
+            changes = None;
+        }
+        match hold.look(both, now) {
             Some(Step::Warn) => buzz(1, 200),
             Some(Step::Go) => {
                 buzz(1, 1200);

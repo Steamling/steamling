@@ -115,13 +115,15 @@ impl Pad {
             return None;
         }
         let dev = Dev::open(&format!("/dev/input/{name}"))?;
-        if !dev.has_any_key(&[SELECT]) || !dev.has_any_key(&[START]) {
+        let capabilities = dev.key_capabilities()?;
+        if !evdev::bit(&capabilities, SELECT) || !evdev::bit(&capabilities, START) {
             return None;
         }
         dev.only_keys(&[SELECT, START]);
         let mut held = Held::default();
+        let keys = dev.keys_down()?;
         for code in [SELECT, START] {
-            held.event(code, dev.key_down(code).unwrap_or(false).into(), sys::monotonic());
+            held.event(code, evdev::bit(&keys, code).into(), sys::monotonic());
         }
         Some(Pad { name, dev, held })
     }
@@ -144,8 +146,12 @@ impl Pad {
     /// Whether they are down and nothing else is. Games have their own uses for the two together
     /// with others, to go back to the title screen for one.
     fn just_these(&self) -> bool {
-        BUTTONS.into_iter().all(|b| self.dev.key_down(b) == Some(b == SELECT || b == START))
+        self.dev.keys_down().is_some_and(|keys| only_quit_buttons(&keys))
     }
+}
+
+fn only_quit_buttons(keys: &[u8]) -> bool {
+    BUTTONS.into_iter().all(|b| evdev::bit(keys, b) == (b == SELECT || b == START))
 }
 
 fn find_pads(pads: &mut Vec<Pad>) {
@@ -321,6 +327,15 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    #[test]
+    fn only_select_and_start_together_close_the_game() {
+        let mut keys = [0u8; evdev::KEY_BYTES];
+        for (code, closes) in [(SELECT, false), (START, true), (0x130, false)] {
+            keys[code as usize / 8] |= 1 << (code % 8);
+            assert_eq!(only_quit_buttons(&keys), closes);
+        }
     }
 
     #[test]

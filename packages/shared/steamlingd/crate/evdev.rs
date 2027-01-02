@@ -61,10 +61,14 @@ fn watch(dir: &std::ffi::CStr) -> Option<OwnedFd> {
     (unsafe { libc::inotify_add_watch(fd.as_raw_fd(), dir.as_ptr(), events) } >= 0).then_some(fd)
 }
 
-pub fn drain_changes(fd: &OwnedFd) {
+pub fn drain_changes(fd: &OwnedFd) -> bool {
     let mut buf = [0u8; 4096];
+    let mut changed = false;
     // SAFETY: reads at most the size of the buffer, until the nonblocking queue is empty.
-    while unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+    while unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0 {
+        changed = true;
+    }
+    changed
 }
 
 impl Dev {
@@ -85,7 +89,11 @@ impl Dev {
 
     /// Whether the device can send any of `codes` (EVIOCGBIT(EV_KEY)).
     pub fn has_any_key(&self, codes: &[u16]) -> bool {
-        self.ioctl_bits(eviocg(0x20 + EV_KEY as u32, KEY_BYTES)).is_some_and(|b| codes.iter().any(|&c| bit(&b, c)))
+        self.key_capabilities().is_some_and(|b| codes.iter().any(|&c| bit(&b, c)))
+    }
+
+    pub fn key_capabilities(&self) -> Option<[u8; KEY_BYTES]> {
+        self.ioctl_bits(eviocg(0x20 + EV_KEY as u32, KEY_BYTES))
     }
 
     /// Has the kernel pass on only these keys, so nothing else wakes the reader. What's down can still
@@ -99,9 +107,13 @@ impl Dev {
         }
     }
 
-    /// Whether `code` is down now (EVIOCGKEY); None if the device has gone.
+    /// One EVIOCGKEY snapshot for a whole chord, or None if the device has gone.
+    pub fn keys_down(&self) -> Option<[u8; KEY_BYTES]> {
+        self.ioctl_bits(eviocg(0x18, KEY_BYTES))
+    }
+
     pub fn key_down(&self, code: u16) -> Option<bool> {
-        self.ioctl_bits(eviocg(0x18, KEY_BYTES)).map(|b| bit(&b, code))
+        self.keys_down().map(|b| bit(&b, code))
     }
 }
 
@@ -169,7 +181,8 @@ mod tests {
         let node = dir.join("event0");
         fs::write(&node, "").unwrap();
         assert!(ready());
-        drain_changes(&fd);
+        assert!(drain_changes(&fd));
+        assert!(!drain_changes(&fd));
         assert!(!ready());
         fs::set_permissions(&node, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(ready());
