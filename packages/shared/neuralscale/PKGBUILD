@@ -17,9 +17,9 @@
 # fex-rootfs is rebuilt too: fex-rootfs pins this pkgver-pkgrel in _nsver, and make check
 # fails until the two match.
 pkgname=neuralscale
-pkgver=20261228
-pkgrel=5
-_commit=5f158c1b87e5259262a2c5fc3825b5770b5fa40d
+pkgver=20270102
+pkgrel=1
+_commit=1fb8ed46cfd69358a39e33794ef1e7d9ab6080a0
 _rustver=1.99.0
 pkgdesc="Upscaling for Proton games with DLSS, FSR or XeSS: FSR 4 Lite, FSR 3, SGSR 2 and the Steamling Upscaler"
 arch=('aarch64')
@@ -38,7 +38,6 @@ _arch='https://archive.archlinux.org/packages'
 _mingw=20260505
 
 source=("neuralscale::git+https://github.com/Steamling/neuralscale.git#commit=${_commit}"
-        '0001-neuralscale-frame.patch'
         "https://static.rust-lang.org/dist/rust-${_rustver}-aarch64-unknown-linux-gnu.tar.xz"
         "https://static.rust-lang.org/dist/rust-std-${_rustver}-x86_64-unknown-linux-gnu.tar.xz"
         "https://static.rust-lang.org/dist/rust-std-${_rustver}-x86_64-pc-windows-gnullvm.tar.xz"
@@ -52,7 +51,6 @@ noextract=("x86sysroot-glibc-${_glibc}.pkg.tar.zst"
            "x86sysroot-gcc-libs-${_gcc}.pkg.tar.zst"
            "x86sysroot-linux-api-headers-${_apihdr}.pkg.tar.zst")
 sha256sums=('SKIP'
-            '39bc1cbbcd1cc5e83d4ee5915319c74355021e1ce25b325cdc3447da2ef5ae59'
             '5a30ce742be0835d9b23fc862db5cbbbc71464e1c9b1fca22917e10e4ba32a92'
             '3e58dff2d0b72196b5ea4e90536e174d400de88564a52694686b81e091169933'
             'dcf636d91ef0639dd31a67169c7d7e27e1f013632490e1af97753b31728e85c0'
@@ -69,7 +67,6 @@ _toolchain() {
 }
 
 prepare() {
-  git -C neuralscale apply "${srcdir}/0001-neuralscale-frame.patch"
   (cd neuralscale && glslangValidator -V --target-env vulkan1.1 -o assets/measure.spv layer/shaders/measure.comp &&
     spirv-val --target-env vulkan1.1 assets/measure.spv)
   local part
