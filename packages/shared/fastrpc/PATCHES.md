@@ -5,7 +5,8 @@ No patches: upstream v1.0.10, built as Fedora's fastrpc-1.0.10-1 is (config base
 
 What differs from upstream's install:
 
-- Only `cdsprpcd.service` is kept. The other DSPs' units go, and so does `60-fastrpc.rules`, whose
+- Keep `fastrpc-healthcheck` and the client libraries. Leave out `fastrpc_test` and its examples.
+- Only the cDSP daemon, its service and manual page are kept. Drop `60-fastrpc.rules`, whose
   ADSP lines would start `adsprpcd` beside `hexagonrpcd`, which the gyro needs.
 - `70-steamling-fastrpc.rules` gives `/dev/fastrpc-cdsp` and `/dev/dma_heap/system` to the user at
   the seat (`uaccess`) and to the `fastrpc` group, and starts `cdsprpcd` with the cDSP node.

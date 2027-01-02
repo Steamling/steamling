@@ -6,7 +6,7 @@
 # with the family's firmware package, with the conf.d file that picks it by model.
 pkgname=fastrpc
 pkgver=1.0.10
-pkgrel=3
+pkgrel=4
 _commit=84e3eff90ab902b39ec07eb1b4a87d796b507fcc   # v1.0.10
 pkgdesc="Qualcomm FastRPC library and cDSP listener, for apps that run code on the compute DSP (NPU)"
 arch=('aarch64')
@@ -41,8 +41,14 @@ package() {
   cd fastrpc
   make DESTDIR="${pkgdir}" install
   find "${pkgdir}" -name '*.la' -delete
-  # Only the cDSP: drop every other DSP's daemon unit and upstream's rules, whose adsp lines would
-  # start adsprpcd next to hexagonrpcd. The daemons themselves stay, unused.
+  # Keep the health check and the client libraries. Only the upstream test runner
+  # loads the example libraries and their v68/v75 DSP counterparts.
+  rm -f "${pkgdir}/usr/bin/fastrpc_test"
+  rm -r "${pkgdir}/usr/lib/fastrpc_test" "${pkgdir}/usr/share/fastrpc_test"
+  # hexagonrpcd already answers the ADSP. Only the cDSP needs a listener here.
+  rm -f "${pkgdir}"/usr/bin/{a,g,s}dsprpcd "${pkgdir}"/usr/share/man/man8/{a,g,s}dsprpcd.8
+  test -x "${pkgdir}/usr/bin/cdsprpcd"
+  test -x "${pkgdir}/usr/bin/fastrpc-healthcheck"
   local u
   for u in "${pkgdir}"/usr/lib/systemd/system/*.service; do
     [ "$(basename "${u}")" = cdsprpcd.service ] || rm -f "${u}"
