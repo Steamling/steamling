@@ -7,7 +7,6 @@
 //
 // The Unreal settings are the engine's own, from its scalability groups. The game's menu can't undo
 // them: Engine.ini counts for more than the menu's quality levels.
-use crate::sys::list;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -229,20 +228,37 @@ fn replace(file: &Path, content: &[u8]) -> io::Result<()> {
     })
 }
 
+/// Keep the same search order without probing every DLL and asset for subfolders.
+/// A symlink or an unknown file type still needs the usual check.
+fn folders(dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    let mut names: Vec<_> = entries
+        .flatten()
+        .filter(|e| !e.file_type().is_ok_and(|t| !t.is_dir() && !t.is_symlink()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names.sort_unstable();
+    names
+}
+
 /// The project folder of an Unreal game: the one with the packed content, next to the engine's.
 fn unreal_project(install: &Path) -> Option<PathBuf> {
     let inside = |dir: &Path| {
         if !dir.join("Engine").is_dir() {
             return None;
         }
-        list(dir).into_iter().filter(|n| n != "Engine").map(|n| dir.join(n)).find(|p| p.join("Content/Paks").is_dir())
+        folders(dir)
+            .into_iter()
+            .filter(|n| n != "Engine")
+            .map(|n| dir.join(n))
+            .find(|p| p.join("Content/Paks").is_dir())
     };
     // A game added to Steam by hand starts in its program's folder, Project/Binaries/Win64.
     let above = || {
         let project = install.parent().filter(|d| d.ends_with("Binaries"))?.parent()?;
         (project.join("Content/Paks").is_dir() && project.with_file_name("Engine").is_dir()).then(|| project.into())
     };
-    inside(install).or_else(|| list(install).into_iter().find_map(|n| inside(&install.join(n)))).or_else(above)
+    inside(install).or_else(|| folders(install).into_iter().find_map(|n| inside(&install.join(n)))).or_else(above)
 }
 
 /// A file that the note names. The game's folder may have moved since, to another drive or handheld,
@@ -257,7 +273,7 @@ fn noted(compat: &Path, line: &str) -> Option<PathBuf> {
 fn played(user: &Path, project: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for home in ["AppData/Local", "Documents/My Games", "Documents", "Saved Games"] {
-        for game in list(user.join(home)) {
+        for game in folders(&user.join(home)) {
             // Documents can be shared across prefixes. Never take another game's
             // Saved/Config as evidence that this game has already run.
             if belongs(&game, project) {
@@ -298,12 +314,12 @@ fn config_folders(user: &Path, project: &Path) -> Vec<PathBuf> {
 pub fn unreal(compat: &Path, install: &Path, level: Option<Level>) -> io::Result<Option<String>> {
     let record = compat.join(RECORD);
     let user = compat.join("pfx/drive_c/users/steamuser");
-    if !install.is_absolute() {
+    if !install.is_absolute() || (level.is_none() && !user.is_dir()) {
         return Ok(None);
     }
     let Some(project) = unreal_project(install) else { return Ok(None) };
     // Proton must create the prefix itself on the first launch.
-    if !user.is_dir() {
+    if level.is_some() && !user.is_dir() {
         return Ok(level.map(|_| "the game has to start once before its graphics can be lowered".into()));
     }
     let note = match fs::read_to_string(&record) {
@@ -644,6 +660,16 @@ mod tests {
         g.set(name, Some(Level::Low)).unwrap();
         assert!(g.user(&format!("Documents/My Games/{name}/Saved/Config/WindowsNoEditor/Engine.ini")).is_file());
         assert!(!g.user("AppData").exists());
+    }
+
+    #[test]
+    fn project_search_skips_regular_files_and_follows_linked_folders() {
+        let g = Game::new("linked", "Game", "Proj");
+        let root = g.0.join("common");
+        fs::write(root.join("setup.exe"), "").unwrap();
+        std::os::unix::fs::symlink("Game", root.join("Alias")).unwrap();
+        assert_eq!(folders(&root), ["Alias", "Game"]);
+        assert_eq!(unreal_project(&root), Some(root.join("Alias/Proj")));
     }
 
     #[test]

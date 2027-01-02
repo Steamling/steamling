@@ -96,17 +96,9 @@ impl Wpctl {
         else {
             return;
         };
-        let deadline = sys::monotonic() + WPCTL_TIMEOUT;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if sys::monotonic() < deadline => std::thread::sleep(Duration::from_millis(5)),
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return;
-                }
-            }
+        if !crate::wait::child_until(&mut child, std::time::Instant::now() + WPCTL_TIMEOUT).unwrap_or(false) {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 

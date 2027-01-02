@@ -247,14 +247,10 @@ fn run_capture(argv: &[&str], env: &[(OsString, OsString)], timeout: Duration) -
             }
         }
     }
-    loop {
-        if child.try_wait().map_err(|e| py::errno_text(&e))?.is_some() {
-            return Ok(stdout);
-        }
-        if Instant::now() >= deadline {
-            return Err(timed_out(&mut child));
-        }
-        std::thread::sleep(Duration::from_millis(2));
+    if crate::wait::child_until(&mut child, deadline).map_err(|e| py::errno_text(&e))? {
+        Ok(stdout)
+    } else {
+        Err(timed_out(&mut child))
     }
 }
 

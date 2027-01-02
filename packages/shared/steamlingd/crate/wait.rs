@@ -45,6 +45,28 @@ impl Process {
     }
 }
 
+/// Reap a helper as soon as it exits. The caller owns timeout cleanup.
+pub fn child_until(child: &mut std::process::Child, deadline: std::time::Instant) -> io::Result<bool> {
+    if child.try_wait()?.is_some() {
+        return Ok(true);
+    }
+    if let Ok(Some(process)) = Process::open(child.id() as libc::pid_t) {
+        process.ends_within(deadline.saturating_duration_since(std::time::Instant::now()));
+        return Ok(child.try_wait()?.is_some());
+    }
+    // A kernel without pidfds must still bound a stuck helper.
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Ok(child.try_wait()?.is_some());
+        }
+        std::thread::sleep(left.min(Duration::from_millis(2)));
+        if child.try_wait()?.is_some() {
+            return Ok(true);
+        }
+    }
+}
+
 /// What the kernel tells of the folders that paths will turn up in.
 struct Folders(OwnedFd);
 
@@ -224,6 +246,15 @@ mod tests {
             timed(|| fs::rename(dir.join("b.part"), &b).unwrap(), || until(&[&a, &b], false, None, LONG).unwrap());
         assert!(there);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn helper_timeout_leaves_cleanup_to_the_caller() {
+        let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        assert!(!child_until(&mut child, std::time::Instant::now() + SHORT).unwrap());
+        drop(child.stdin.take());
+        assert!(child_until(&mut child, std::time::Instant::now() + Duration::from_secs(5)).unwrap());
+        assert!(child.try_wait().unwrap().unwrap().success());
     }
 
     #[test]
